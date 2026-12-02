@@ -1,15 +1,11 @@
-import html
 import os
-from typing import List, Optional
 
 import streamlit as st
 from dotenv import load_dotenv
-from pydantic import BaseModel
 
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.exceptions import OutputParserException
-from langchain_mistralai import ChatMistralAI
+from langchain_google_genai import ChatGoogleGenerativeAI
+from college_advisor import CollegeAdvice, best_college_json, parser, prompt
 
 # --------------------------------------------------
 # Configuration
@@ -24,72 +20,20 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-MODEL_NAME = os.getenv("MISTRAL_MODEL", "mistral-small-latest")
-API_KEY_PRESENT = bool(os.getenv("MISTRAL_API_KEY"))
+MODEL_NAME = os.getenv("GOOGLE_MODEL", "gemini-3.5-flash-lite")
+API_KEY_PRESENT = bool(os.getenv("GOOGLE_API_KEY"))
 
 ACCENT = "#2563eb"
 ACCENT_DARK = "#1e3a8a"
 
-# --------------------------------------------------
-# Schema
-# --------------------------------------------------
-
-
-class College(BaseModel):
-    name: str
-    established_year: Optional[str] = None
-    location: Optional[str] = None
-    country: Optional[str] = None
-    affiliation: Optional[str] = None
-    accreditation: Optional[str] = None
-    courses_offered: List[str] = []
-    departments: List[str] = []
-    fees: Optional[str] = None
-    ranking: Optional[str] = None
-    admission_criteria: Optional[str] = None
-    website: Optional[str] = None
-    contact_info: Optional[str] = None
-    overview: str
-
-
-parser = PydanticOutputParser(pydantic_object=College)
-
-prompt = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            """
-You are CollegeSage, an AI assistant specialized in analyzing colleges and universities.
-
-Your task is to take raw, unstructured information about a college and
-transform it into structured JSON data.
-
-Follow these rules:
-
-1. Extract information only from the provided text.
-2. Do not invent information.
-3. If information is missing, use null or an empty list where appropriate.
-4. Generate a clean and concise overview.
-5. Return the result according to these formatting instructions:
-
-{format_instructions}
-""",
-        ),
-        (
-            "human",
-            """
-Analyze the following raw college information:
-
-{college_text}
-""",
-        ),
-    ]
-)
-
 
 @st.cache_resource
 def get_model(model_name: str):
-    return ChatMistralAI(model=model_name)
+    return ChatGoogleGenerativeAI(
+        model=model_name,
+        google_api_key=os.getenv("GOOGLE_API_KEY"),
+        retries=2,
+    )
 
 
 model = get_model(MODEL_NAME) if API_KEY_PRESENT else None
@@ -222,7 +166,7 @@ st.markdown(
 )
 
 # --------------------------------------------------
-# Sidebar — status + saved colleges ("database")
+# Sidebar — API status and model
 # --------------------------------------------------
 
 with st.sidebar:
@@ -233,7 +177,7 @@ with st.sidebar:
             """
             <div class="sidebar-card">
                 <span class="status-dot"></span><b>Online</b><br>
-                <small style="color:#a1a1aa;">Ready to analyze.</small>
+                <small style="color:#a1a1aa;">Ready to advise.</small>
             </div>
             """,
             unsafe_allow_html=True,
@@ -243,7 +187,7 @@ with st.sidebar:
             """
             <div class="sidebar-card">
                 <span class="status-dot offline"></span><b>Missing API key</b><br>
-                <small style="color:#a1a1aa;">Set MISTRAL_API_KEY in your .env file.</small>
+                <small style="color:#a1a1aa;">Set GOOGLE_API_KEY in your .env file.</small>
             </div>
             """,
             unsafe_allow_html=True,
@@ -261,7 +205,7 @@ st.markdown(
     <div class="hero">
         <div class="hero-icon">🎓</div>
         <h1>CollegeAdvisor</h1>
-        <p>Paste a paragraph about a college — get clean, structured info back.</p>
+        <p>Compare colleges and get advice based on what matters to you.</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -271,16 +215,34 @@ st.markdown(
 # Input
 # --------------------------------------------------
 
-para = st.text_area(
-    "College paragraph",
-    height=180,
-    placeholder="Paste a raw paragraph about the college here...",
-    label_visibility="collapsed",
+student_priorities = st.text_area(
+    "What matters to you?",
+    height=100,
+    placeholder=(
+        "For example: I want to study computer science, need affordable fees, "
+        "and prefer a college near home."
+    ),
+)
+
+college_information = st.text_area(
+    "College names and details",
+    height=220,
+    placeholder=(
+        "Enter one or more college names. Add any details you have.\n\n"
+        "College A: Stanford University\n"
+        "College B: Massachusetts Institute of Technology"
+    ),
+)
+
+st.caption(
+    "College names alone are enough for a basic assessment. That information "
+    "comes from the AI's general knowledge, not a live web lookup, and may be "
+    "out of date. Verify fees, admissions, and courses with the college."
 )
 
 analyze_clicked = st.button(
-    "✨ Analyze college",
-    use_container_width=True,
+    "✨ Get college advice",
+    width="stretch",
     disabled=not API_KEY_PRESENT,
 )
 
@@ -289,30 +251,70 @@ if analyze_clicked:
     st.session_state.raw_response = None
     st.session_state.error = None
 
-    if not para.strip():
-        st.session_state.error = "Paste a paragraph about the college first."
+    if not student_priorities.strip():
+        st.session_state.error = "Tell us what matters to you before getting advice."
+    elif not college_information.strip():
+        st.session_state.error = "Enter at least one college name."
     else:
         try:
-            with st.spinner("Reading between the lines..."):
+            with st.spinner("Assessing colleges against your priorities..."):
                 final_prompt = prompt.invoke(
                     {
-                        "college_text": para,
+                        "student_priorities": student_priorities,
+                        "college_information": college_information,
                         "format_instructions": parser.get_format_instructions(),
                     }
                 )
                 res = model.invoke(final_prompt)
 
             try:
-                college = parser.parse(res.content)
-                st.session_state.result = college
+                advice = parser.parse(res.content)
+                distinct_names = {
+                    college.name.strip().casefold()
+                    for college in advice.colleges
+                }
+                if not distinct_names:
+                    st.session_state.raw_response = res.content
+                    st.session_state.error = (
+                        "I couldn't identify a college name. Enter at least one "
+                        "college clearly and try again."
+                    )
+                elif (
+                    advice.recommended_college
+                    and advice.recommended_college.strip().casefold()
+                    not in distinct_names
+                ):
+                    st.session_state.raw_response = res.content
+                    st.session_state.error = (
+                        "The recommendation did not match a college in the "
+                        "comparison. Please try again."
+                    )
+                else:
+                    st.session_state.result = advice
             except OutputParserException:
                 st.session_state.raw_response = res.content
                 st.session_state.error = (
-                    "The model's reply couldn't be parsed into the expected "
-                    "structure. Raw response is shown below."
+                    "The advisor's reply couldn't be parsed into the expected "
+                    "comparison. Raw response is shown below."
                 )
         except Exception as exc:  # noqa: BLE001
-            st.session_state.error = f"Request failed: {exc}"
+            message = str(exc)
+            if "401" in message or "403" in message or "api key" in message.lower():
+                st.session_state.error = (
+                    "Gemini API error: check that GOOGLE_API_KEY is valid and "
+                    "that the selected model is available for your account."
+                )
+            elif (
+                "429" in message
+                or "quota" in message.lower()
+                or "resource_exhausted" in message.lower()
+            ):
+                st.session_state.error = (
+                    "Gemini API quota or rate limit reached. Wait for the "
+                    "limit to reset, then try again."
+                )
+            else:
+                st.session_state.error = f"Request failed: {message}"
 
 # --------------------------------------------------
 # Output
@@ -324,56 +326,66 @@ if st.session_state.error:
         st.code(st.session_state.raw_response, language="text")
 
 if st.session_state.result:
-    college: College = st.session_state.result
+    advice: CollegeAdvice = st.session_state.result
 
-    course_tags = "".join(f'<span class="tag">{html.escape(c)}</span>' for c in college.courses_offered)
-    dept_list = ", ".join(college.departments) if college.departments else "—"
+    st.subheader("Your recommendation")
+    if advice.recommended_college:
+        st.success("Best match based on your priorities:")
+        st.text(advice.recommended_college)
+    else:
+        st.info("There isn't enough evidence for one clear recommendation.")
+    st.text(advice.recommendation_reason)
 
-    meta_bits = [
-        b
-        for b in [college.location, college.country, college.established_year]
-        if b
-    ]
-    sub_line = " · ".join(meta_bits)
-
-    st.markdown(
-        f"""
-        <div class="college-card">
-            <div class="college-title">{html.escape(college.name)}</div>
-            <div class="college-sub">{html.escape(sub_line)}</div>
-
-            {course_tags}
-
-            <div class="field-label">Affiliation</div>
-            <div class="field-value">{html.escape(college.affiliation or '—')}</div>
-
-            <div class="field-label">Accreditation</div>
-            <div class="field-value">{html.escape(college.accreditation or '—')}</div>
-
-            <div class="field-label">Departments</div>
-            <div class="field-value">{html.escape(dept_list)}</div>
-
-            <div class="field-label">Overview</div>
-            <div class="field-value">{html.escape(college.overview)}</div>
-
-            <div class="field-label">Ranking</div>
-            <div class="field-value">{html.escape(college.ranking or '—')}</div>
-
-            <div class="field-label">Fees</div>
-            <div class="field-value">{html.escape(college.fees or '—')}</div>
-
-            <div class="field-label">Admission criteria</div>
-            <div class="field-value">{html.escape(college.admission_criteria or '—')}</div>
-
-            <div class="field-label">Website</div>
-            <div class="field-value">{html.escape(college.website or '—')}</div>
-
-            <div class="field-label">Contact info</div>
-            <div class="field-value">{html.escape(college.contact_info or '—')}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    st.subheader(
+        "College assessment"
+        if len(advice.colleges) == 1
+        else "College comparison"
     )
+    comparison = [
+        {
+            "College": college.name,
+            "Location": college.location or college.country or "Not provided",
+            "Courses": ", ".join(college.courses_offered) or "Not provided",
+            "Fees": college.fees or "Not provided",
+            "Admission": college.admission_criteria or "Not provided",
+            "Fit": college.preference_fit,
+        }
+        for college in advice.colleges
+    ]
+    st.dataframe(comparison, hide_index=True, width="stretch")
 
-    with st.expander("View raw JSON"):
-        st.code(college.model_dump_json(indent=2), language="json")
+    for college in advice.colleges:
+        with st.expander(college.name):
+            st.markdown("**Overview**")
+            st.text(college.overview)
+
+            if college.strengths:
+                st.markdown("**Strengths for you**")
+                st.text("\n".join(f"- {item}" for item in college.strengths))
+
+            if college.tradeoffs:
+                st.markdown("**Tradeoffs to consider**")
+                st.text("\n".join(f"- {item}" for item in college.tradeoffs))
+
+            st.markdown("**How it matches your priorities**")
+            st.text(college.preference_fit)
+
+            if college.missing_information:
+                st.markdown("**Information to verify**")
+                st.text(
+                    "\n".join(f"- {item}" for item in college.missing_information)
+                )
+
+            if college.website:
+                st.markdown("**Website from supplied information**")
+                st.text(college.website)
+
+    if advice.next_steps:
+        st.subheader("Suggested next steps")
+        st.text("\n".join(f"- {item}" for item in advice.next_steps))
+
+    with st.expander("View best-college JSON"):
+        st.code(
+            best_college_json(advice).model_dump_json(indent=2),
+            language="json",
+        )
